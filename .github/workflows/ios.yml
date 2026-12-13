@@ -55,8 +55,8 @@ jobs:
                   CFBundleExecutable: $(EXECUTABLE_NAME)
                   CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
                   CFBundlePackageType: APPL
-                  CFBundleShortVersionString: "1.0"
-                  CFBundleVersion: "1"
+                  CFBundleShortVersionString: "1.1"
+                  CFBundleVersion: "2"
                   LSRequiresIPhoneOS: true
                   NSMicrophoneUsageDescription: ProxVoice ใช้ไมค์เพื่อคุยกับเพื่อนที่อยู่ใกล้ในเกม
                   UIBackgroundModes: [audio]
@@ -140,7 +140,7 @@ jobs:
           <key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>__IPA_URL__</string></dict></array>
           <key>metadata</key><dict>
           <key>bundle-identifier</key><string>${BUNDLE_ID}</string>
-          <key>bundle-version</key><string>1.0</string>
+          <key>bundle-version</key><string>1.1</string>
           <key>kind</key><string>software</string>
           <key>title</key><string>ProxVoice</string>
           </dict></dict></array></dict></plist>

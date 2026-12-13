@@ -1,6 +1,7 @@
 // ProxVoice for iOS — proximity voice chat for Minecraft Bedrock.
 // Talks to the same ProxVoice server (Cloudflare) as the web page, so app users and web users hear each other.
 // Unlike the web page, this app keeps the mic and speaker running when you switch to Minecraft.
+// Rooms work like the web page: https://…/r/<room>/  (no room = the main room).
 
 import SwiftUI
 import AVFoundation
@@ -107,6 +108,12 @@ final class VoiceClient: NSObject, ObservableObject {
     @Published var gameText = "กำลังรอข้อมูลจากเกม"
     @Published var peers: [PeerInfo] = []
     @Published var muted = false { didSet { applyMic() } }
+    // "ปิดหู": hear nobody (like the web page's deafen button)
+    @Published var deaf = false { didSet { updateAudio() } }
+    // room: "" = main room, otherwise /r/<room>/ on the server (same rooms as the web page and Android app)
+    @Published var room: String = UserDefaults.standard.string(forKey: "room") ?? ""
+    @Published var recentRooms: [String] = UserDefaults.standard.stringArray(forKey: "recentRooms") ?? []
+    @Published var connectedRoom = ""
     @Published var volume: Double = (UserDefaults.standard.object(forKey: "vol") as? Double) ?? 1.0 {
         didSet { UserDefaults.standard.set(volume, forKey: "vol"); updateAudio() }
     }
@@ -202,6 +209,64 @@ final class VoiceClient: NSObject, ObservableObject {
         }
     }
 
+    // MARK: rooms
+
+    static func isRoomName(_ r: String) -> Bool {
+        r.range(of: "^[a-z0-9][a-z0-9-]{1,31}$", options: .regularExpression) != nil
+    }
+
+    /// Accepts a room name or a pasted room link (https://server/r/<room>/). Returns false if it is not valid.
+    @discardableResult
+    func applyRoomInput() -> Bool {
+        var r = room.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let m = r.range(of: "/r/[a-z0-9][a-z0-9-]{1,31}", options: .regularExpression) {
+            // a link: take the server from it too
+            if r.hasPrefix("http"), let u = URL(string: r), let host = u.host {
+                serverURL = (u.scheme ?? "https") + "://" + host + (u.port.map { ":\($0)" } ?? "")
+            }
+            r = String(r[m].dropFirst(3))
+        }
+        if r.isEmpty || r == "main" { room = ""; return true }
+        guard VoiceClient.isRoomName(r) else {
+            error = "ชื่อห้องใช้ได้แค่ a-z 0-9 และ - ยาว 2–32 ตัว"
+            return false
+        }
+        room = r
+        return true
+    }
+
+    func pickRoom(_ r: String) {
+        room = r
+        error = ""
+    }
+
+    private func rememberRoom(_ r: String) {
+        UserDefaults.standard.set(r, forKey: "room")
+        guard !r.isEmpty else { return }
+        recentRooms = [r] + recentRooms.filter { $0 != r }
+        if recentRooms.count > 6 { recentRooms = Array(recentRooms.prefix(6)) }
+        UserDefaults.standard.set(recentRooms, forKey: "recentRooms")
+    }
+
+    func forgetRoom(_ r: String) {
+        recentRooms.removeAll { $0 == r }
+        UserDefaults.standard.set(recentRooms, forKey: "recentRooms")
+    }
+
+    private var httpBase: String {
+        var base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        if !base.hasPrefix("http") && !base.hasPrefix("ws") { base = "https://" + base }
+        return base
+    }
+
+    /// Link to give friends (opens the web page of this room; the apps can paste it too)
+    var roomLink: String {
+        httpBase + (connectedRoom.isEmpty ? "/" : "/r/\(connectedRoom)/")
+    }
+
+    var roomTitle: String { connectedRoom.isEmpty ? "ห้องหลัก" : "ห้อง \(connectedRoom)" }
+
     // MARK: server socket
 
     func requestCode() { connect(first: ["type": "request-code"]) }
@@ -214,6 +279,7 @@ final class VoiceClient: NSObject, ObservableObject {
 
     private func connect(first: [String: Any]) {
         error = ""
+        guard applyRoomInput() else { return }
         AVAudioSession.sharedInstance().requestRecordPermission { ok in
             DispatchQueue.main.async {
                 guard ok else {
@@ -226,18 +292,19 @@ final class VoiceClient: NSObject, ObservableObject {
     }
 
     private func openSocket(first: [String: Any]) {
-        var base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        UserDefaults.standard.set(base, forKey: "server")
-        while base.hasSuffix("/") { base.removeLast() }
+        UserDefaults.standard.set(serverURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "server")
+        var base = httpBase
         if base.hasPrefix("https://") { base = "wss://" + base.dropFirst(8) }
         else if base.hasPrefix("http://") { base = "ws://" + base.dropFirst(7) }
-        else if !base.hasPrefix("ws") { base = "wss://" + base }
-        guard let url = URL(string: base + "/ws") else {
+        let roomNow = room
+        guard let url = URL(string: base + (roomNow.isEmpty ? "" : "/r/\(roomNow)") + "/ws") else {
             error = "ที่อยู่เซิร์ฟเวอร์ไม่ถูกต้อง"
             return
         }
         closeSocket()
         startAudio()
+        connectedRoom = roomNow
+        rememberRoom(roomNow)
         phase = .connecting
         socketID += 1
         let task = session.webSocketTask(with: url)
@@ -292,7 +359,7 @@ final class VoiceClient: NSObject, ObservableObject {
     private func dropped(_ why: String) {
         let wasIn = phase == .inVoice || phase == .code || phase == .connecting
         leave()
-        if wasIn { error = why + " — ขอรหัสใหม่แล้วพิมพ์ในแชทอีกครั้ง" }
+        if wasIn { error = why + " — กดขอรหัสใหม่แล้วเชื่อมอีกครั้ง" }
     }
 
     func leave() {
@@ -477,7 +544,7 @@ final class VoiceClient: NSObject, ObservableObject {
             } else {
                 peer.dist = .infinity
             }
-            peer.remoteTrack?.source.volume = gain * volume
+            peer.remoteTrack?.source.volume = deaf ? 0 : gain * volume
             // stop uploading my voice to players who are far away (saves mobile data)
             let shouldSend = peer.dist <= range + 8
             if shouldSend != peer.sending, let sender = peer.sender {
@@ -511,6 +578,7 @@ struct ContentView: View {
     @EnvironmentObject var v: VoiceClient
     @State private var bdsCode = ""
     @State private var showServer = false
+    @State private var copied = false
 
     var body: some View {
         ZStack {
@@ -519,7 +587,12 @@ struct ContentView: View {
                 VStack(spacing: 16) {
                     HStack {
                         Image(systemName: "waveform.circle.fill").font(.system(size: 30)).foregroundColor(purple)
-                        Text("ProxVoice").font(.system(size: 26, weight: .bold))
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text("ProxVoice").font(.system(size: 26, weight: .bold))
+                            if v.phase != .start {
+                                Text(v.roomTitle).font(.caption).foregroundColor(.secondary)
+                            }
+                        }
                         Spacer()
                     }
                     .padding(.top, 8)
@@ -550,15 +623,40 @@ struct ContentView: View {
         VStack(spacing: 16) {
             Box {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("โลกส่วนตัว").font(.headline)
-                    Text("กดขอรหัส แล้วพิมพ์รหัสในแชทของเกม").font(.subheadline).foregroundColor(.secondary)
+                    Text("ห้อง").font(.headline)
+                    Text("ใส่ชื่อห้องที่แอดมินให้มา หรือวางลิงก์ห้อง • เว้นว่าง = ห้องหลัก").font(.subheadline).foregroundColor(.secondary)
+                    TextField("ชื่อห้อง เช่น mysmp", text: $v.room)
+                        .textInputAutocapitalization(.never)
+                        .disableAutocorrection(true)
+                        .keyboardType(.URL)
+                        .padding(12).background(Color.black.opacity(0.35)).cornerRadius(10)
+                    if !v.recentRooms.isEmpty {
+                        Text("ห้องล่าสุด").font(.caption).foregroundColor(.secondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                RoomChip(title: "ห้องหลัก", on: v.room.isEmpty) { v.pickRoom("") }
+                                ForEach(v.recentRooms, id: \.self) { r in
+                                    RoomChip(title: r, on: v.room == r) { v.pickRoom(r) }
+                                        .contextMenu {
+                                            Button(role: .destructive) { v.forgetRoom(r) } label: { Label("ลบออกจากรายการ", systemImage: "trash") }
+                                        }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Box {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("ขอรหัส → พิมพ์ในเกม").font(.headline)
+                    Text("เซิร์ฟ BDS: พิมพ์ /voice:link รหัส • โลกส่วนตัว: พิมพ์รหัสในแชท").font(.subheadline).foregroundColor(.secondary)
                     BigButton(title: "ขอรหัส", icon: "key.fill") { v.requestCode() }
                 }
             }
             Box {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("เซิร์ฟเวอร์ BDS").font(.headline)
-                    Text("พิมพ์ /voice:link ในเกม แล้วใส่รหัส 6 หลักที่นี่").font(.subheadline).foregroundColor(.secondary)
+                    Text("มีรหัส 6 หลักจากเกม").font(.headline)
+                    Text("เซิร์ฟ BDS: พิมพ์ /voice:link ในเกม แล้วใส่รหัส 6 หลักที่ได้").font(.subheadline).foregroundColor(.secondary)
                     TextField("รหัส 6 หลัก", text: $bdsCode)
                         .keyboardType(.numberPad)
                         .padding(12).background(Color.black.opacity(0.35)).cornerRadius(10)
@@ -591,14 +689,16 @@ struct ContentView: View {
     private var codeView: some View {
         Box {
             VStack(spacing: 14) {
-                Text("พิมพ์รหัสนี้ในแชทของเกม").font(.headline)
+                Text("พิมพ์รหัสนี้ในเกม").font(.headline)
                 Text(v.code)
                     .font(.system(size: 44, weight: .heavy, design: .monospaced))
                     .kerning(6)
                     .foregroundColor(purple)
+                Text("เซิร์ฟ BDS: /voice:link \(v.code.lowercased())")
+                    .font(.system(.subheadline, design: .monospaced))
                 Text(v.minecraftOnline
-                     ? "หมดอายุใน 5 นาที • พิมพ์ตัวเล็กหรือใหญ่ก็ได้ • สลับไปเกมได้เลย แอปยังทำงานอยู่"
-                     : "ยังไม่มีเกมเชื่อมต่อ — เจ้าของโลกต้องพิมพ์ /connect ก่อน แล้วค่อยพิมพ์รหัส")
+                     ? "โลกส่วนตัว: พิมพ์รหัสในแชท • หมดอายุใน 10 นาที • สลับไปเกมได้เลย แอปยังทำงานอยู่"
+                     : "หมดอายุใน 10 นาที • โลกส่วนตัว: เจ้าของโลกต้องรัน bridge และพิมพ์ /connect ก่อน")
                     .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
                 HStack {
                     BigButton(title: "คัดลอก", icon: "doc.on.doc") { UIPasteboard.general.string = v.code.lowercased() }
@@ -627,7 +727,17 @@ struct ContentView: View {
                         BigButton(title: v.muted ? "ไมค์ปิดอยู่" : "ปิดไมค์", icon: v.muted ? "mic.slash.fill" : "mic.fill", tint: v.muted ? .red : purple) {
                             v.muted.toggle()
                         }
-                        BigButton(title: "ออก", icon: "rectangle.portrait.and.arrow.right", tint: .gray) { v.leave() }
+                        BigButton(title: v.deaf ? "เปิดหู" : "ปิดหู", icon: v.deaf ? "speaker.slash.fill" : "headphones", tint: v.deaf ? .red : .gray) {
+                            v.deaf.toggle()
+                        }
+                    }
+                    HStack {
+                        BigButton(title: copied ? "คัดลอกแล้ว" : "ลิงก์ห้อง", icon: "link", tint: .gray) {
+                            UIPasteboard.general.string = v.roomLink
+                            copied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                        }
+                        BigButton(title: "ออก / เปลี่ยนห้อง", icon: "rectangle.portrait.and.arrow.right", tint: .gray) { v.leave() }
                     }
                     HStack {
                         Image(systemName: "speaker.wave.1.fill").foregroundColor(.secondary)
@@ -695,6 +805,22 @@ struct BigButton: View {
             .background(tint.opacity(0.9))
             .foregroundColor(.white)
             .cornerRadius(12)
+        }
+    }
+}
+
+struct RoomChip: View {
+    let title: String
+    let on: Bool
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(on ? purple.opacity(0.85) : Color.black.opacity(0.35))
+                .foregroundColor(.white)
+                .cornerRadius(20)
         }
     }
 }
